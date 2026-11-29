@@ -34,7 +34,7 @@ func TestNewServer_ReadOnly(t *testing.T) {
 
 	tools := toolNames(t, server)
 	for _, name := range []string{
-		"confluence_search_cql",
+		"confluence_recent_edits", "confluence_search_cql",
 		"confluence_get_page_children",
 		"confluence_get_page_ancestors",
 		"confluence_list_page_versions",

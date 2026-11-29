@@ -8,6 +8,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/url"
+	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -74,6 +76,7 @@ func nextCursor(nextLink string) string {
 
 // PageSummary is a flattened, human-readable view of a Confluence page.
 type PageSummary struct {
+	Citation   string  `json:"citation,omitempty" jsonschema:"page title, version and permanent link for copying"`
 	ID         string  `json:"id" jsonschema:"the page ID"`
 	Title      string  `json:"title,omitempty" jsonschema:"the page title"`
 	Status     string  `json:"status,omitempty" jsonschema:"the page status (current, archived)"`
@@ -102,6 +105,18 @@ func pageToSummary(page *confluence.Page) PageSummary {
 	return s
 }
 
+func citedPage(client *confluence.Client, page *confluence.Page) PageSummary {
+	out := pageToSummary(page)
+	if page.ID != "" {
+		out.Citation = strings.Join(strings.Fields(page.Title), " ")
+		if out.Version > 0 {
+			out.Citation += fmt.Sprintf(" (v%d)", out.Version)
+		}
+		out.Citation += " — " + client.PageAddress(page.ID)
+	}
+	return out
+}
+
 // GetPageInput is the input for the confluence_get_page tool.
 type GetPageInput struct {
 	PageID     string `json:"page_id" jsonschema:"the Confluence page ID"`
@@ -120,7 +135,7 @@ func getPage(client *confluence.Client) mcp.ToolHandlerFor[GetPageInput, PageSum
 		if err != nil {
 			return nil, PageSummary{}, fmt.Errorf("get page %s: %w", in.PageID, err)
 		}
-		out := pageToSummary(page)
+		out := citedPage(client, page)
 		out.RawContent = rawBody(page.Body, in.BodyFormat)
 		if out.RawContent != nil {
 			out.BodyFormat = in.BodyFormat
@@ -258,7 +273,7 @@ func searchPages(client *confluence.Client) mcp.ToolHandlerFor[SearchPagesInput,
 			NextCursor: nextCursor(result.Links.Next),
 		}
 		for i := range result.Results {
-			out.Pages[i] = pageToSummary(&result.Results[i])
+			out.Pages[i] = citedPage(client, &result.Results[i])
 		}
 		return nil, out, nil
 	}
@@ -394,7 +409,7 @@ func getSpacePages(client *confluence.Client) mcp.ToolHandlerFor[GetSpacePagesIn
 			NextCursor: nextCursor(result.Links.Next),
 		}
 		for i := range result.Results {
-			out.Pages[i] = pageToSummary(&result.Results[i])
+			out.Pages[i] = citedPage(client, &result.Results[i])
 		}
 		return nil, out, nil
 	}
@@ -504,6 +519,74 @@ func searchCQL(client *confluence.Client) mcp.ToolHandlerFor[SearchCQLInput, Sea
 			out.Results[i] = cqlResultToSummary(&result.Results[i])
 		}
 		return nil, out, nil
+	}
+}
+
+type RecentEditsInput struct {
+	Limit  int    `json:"limit,omitempty" jsonschema:"candidate pages per request, default 25"`
+	Cursor string `json:"cursor,omitempty"`
+}
+
+type RecentEditsOutput struct {
+	Pages      []SearchCQLResultSummary `json:"pages"`
+	NextCursor string                   `json:"next_cursor,omitempty"`
+}
+
+func recentEdits(client *confluence.Client) mcp.ToolHandlerFor[RecentEditsInput, RecentEditsOutput] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in RecentEditsInput) (*mcp.CallToolResult, RecentEditsOutput, error) {
+		account, err := client.CurrentAccountID(ctx)
+		if err != nil {
+			return nil, RecentEditsOutput{}, err
+		}
+		cutoff := time.Now().AddDate(0, 0, -30)
+		_, hits, err := searchCQL(client)(ctx, req, SearchCQLInput{CQL: `type = page AND contributor = currentUser() AND lastmodified >= now("-31d") ORDER BY lastmodified DESC`, Limit: in.Limit, Cursor: in.Cursor})
+		if err != nil {
+			return nil, RecentEditsOutput{}, err
+		}
+		out := RecentEditsOutput{Pages: []SearchCQLResultSummary{}, NextCursor: hits.NextCursor}
+		for _, hit := range hits.Results {
+			if hit.ID == "" {
+				continue
+			}
+			ok, err := editedSince(ctx, client, hit.ID, account, cutoff)
+			if err != nil {
+				return nil, RecentEditsOutput{}, err
+			}
+			if ok {
+				out.Pages = append(out.Pages, hit)
+			}
+		}
+		return nil, out, nil
+	}
+}
+
+func editedSince(ctx context.Context, client *confluence.Client, id, account string, cutoff time.Time) (bool, error) {
+	cursor := ""
+	for {
+		page, err := client.ListPageVersions(ctx, confluence.ListPageVersionsInput{PageID: id, Limit: 50, Sort: "-modified-date", Cursor: cursor})
+		if err != nil {
+			return false, err
+		}
+		for _, v := range page.Results {
+			at, err := time.Parse(time.RFC3339, v.CreatedAt)
+			if err != nil {
+				return false, fmt.Errorf("page %s version %d date: %w", id, v.Number, err)
+			}
+			if at.Before(cutoff) {
+				return false, nil
+			}
+			if v.AuthorID == account {
+				return true, nil
+			}
+		}
+		next := nextCursor(page.Links.Next)
+		if next == "" {
+			return false, nil
+		}
+		if next == cursor {
+			return false, fmt.Errorf("page %s returned a repeated version cursor", id)
+		}
+		cursor = next
 	}
 }
 
@@ -962,6 +1045,7 @@ func registerReadTools(s *mcp.Server, client *confluence.Client) {
 		Description: "Search Confluence content with CQL (Confluence Query Language)",
 		Annotations: readOnlyHint,
 	}, searchCQL(client))
+	mcp.AddTool(s, &mcp.Tool{Name: "confluence_recent_edits", Description: "List pages you edited within 30 days. Follow next_cursor for more candidates.", Annotations: readOnlyHint}, recentEdits(client))
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "confluence_get_space",

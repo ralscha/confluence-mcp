@@ -149,6 +149,24 @@ func decodeResponse(body []byte, out any) error {
 	return nil
 }
 
+func (c *Client) CurrentAccountID(ctx context.Context) (string, error) {
+	var user User
+	if err := c.doJSON(ctx, "GET", "wiki/rest/api/user/current", nil, nil, &user); err != nil {
+		return "", err
+	}
+	if user.AccountID == "" {
+		return "", fmt.Errorf("current Confluence user has no account ID")
+	}
+	return user.AccountID, nil
+}
+
+// PageAddress returns the stable browser permalink for a page ID.
+func (c *Client) PageAddress(id string) string {
+	u := c.baseURL.JoinPath("wiki", "pages", "viewpage.action")
+	u.RawQuery = url.Values{"pageId": {id}}.Encode()
+	return u.String()
+}
+
 // newRequest builds an HTTP request with Basic auth.
 func (c *Client) newRequest(ctx context.Context, method, path string, query url.Values, body io.Reader) (*http.Request, error) {
 	u := *c.baseURL
